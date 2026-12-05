@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="12%" y1="12%" x2="88%" y2="88%">
+      <stop offset="0%" stop-color="#1E3A8A"/>
+      <stop offset="55%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#bg)"/>
+  <circle cx="64" cy="64" r="34" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="3" stroke-dasharray="8 6"/>
+  <!-- Left four-point star (Gemini) -->
+  <path d="M46 42 C46 54 50 58 62 58 C50 58 46 62 46 74 C46 62 42 58 30 58 C42 58 46 54 46 42 Z" fill="url(#spark)"/>
+  <!-- Right six-point Astra star -->
+  <g transform="translate(82 70)" fill="#FDE68A">
+    <polygon points="0,-16 4,-4 16,0 4,4 0,16 -4,4 -16,0 -4,-4"/>
+    <circle cx="0" cy="0" r="4.5" fill="#1E3A8A"/>
+  </g>
+</svg>

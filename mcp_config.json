@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "astra-bridge": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/codex-astra-mcp.mjs"],
+      "timeoutSeconds": 900,
+      "tools": {
+        "astra_consult": {
+          "eager": true
+        },
+        "astra_review": {
+          "eager": true
+        },
+        "astra_code_task": {
+          "eager": true
+        },
+        "astra_resume": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

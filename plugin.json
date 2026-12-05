@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "codex-astra-collab",
+  "displayName": "Codex Astra Collab",
+  "version": "1.0.0",
+  "description": "Collaborate with OpenAI GPT-6.2 Astra and Sol inside Antigravity via your ChatGPT subscription quota, with smart task routing, multi-turn sessions, and parallel execution.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查 GPT-6.2 Astra 的连接状态和可用模型",
+    "用双模型协作：帮我审查当前改动中的并发与安全隐患",
+    "把复杂算法/疑难 Bug 交给 Astra 攻坚，你负责前端与集成"
+  ],
+  "author": {
+    "name": "ShinoSaiko",
+    "url": "https://github.com/ShinoSaiko"
+  },
+  "homepage": "https://github.com/ShinoSaiko/gemini-astra-collab",
+  "repository": "https://github.com/ShinoSaiko/gemini-astra-collab",
+  "license": "MIT",
+  "keywords": ["codex", "gpt-6.2-astra", "openai", "multi-model", "review", "debugging"]
+}
