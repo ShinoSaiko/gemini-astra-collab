@@ -40,11 +40,11 @@ Antigravity (Gemini 主控编排)
 
 ### 核心特性
 
-1. **零外部依赖**：纯 Node.js (`>=20`) ESM 实现的 Stdio MCP Server，无需 `npm install` 或额外 Python 包。
-2. **直接消耗 ChatGPT 订阅额度**：通过 `--ignore-user-config` 隔离 Codex Desktop 桌面端插件与钩子，仅复用 `codex login` 的 ChatGPT OAuth 凭证，启动快且无冲突。
-3. **有状态多轮续聊**：自动解析 Codex JSONL 输出中的 `thread_id`，通过 `astra_resume` 实现同一会话上下文的持续追问、技术辩论与迭代修改。
-4. **后台并行 + Git Worktree 隔离**：内置轻量级 `astra-partner` 后台子代理与 `worktree: true` 选项，Gemini 写前端/文档的同时 Astra 在后台并行攻坚后端/算法，互不覆盖文件。
-5. **Windows 深度适配**：Prompt 全程通过 UTF-8 `stdin` 管道传入（彻底避开 PowerShell 引号转义与中文乱码），并自动补全 `windows.sandbox="elevated"` 与 `approval_policy="never"` 保证沙箱正常执行。
+1. **基于前沿研究防退化的提示词架构**：遵循 **单模型默认（避免紧耦合顺序任务拆分导致的 39%–70% 性能下降）**、**隔离作者解释的对抗 Review（防互吹/顺从偏差）**、**GPT-6.2 完整证据交付（避免旧式“尽量简短”指令导致推理截断）** 与 **Gemini 集中验证把关**。
+2. **零外部依赖与安全子进程管理**：纯 Node.js (`>=20`) ESM Stdio MCP Server，禁用 `shell: true`，支持流式 JSONL 解析、受控 stderr 截断、`EPIPE` 防护与完整进程树清理。
+3. **严格复用 ChatGPT 订阅额度**：以 `--ignore-user-config` 隔离 Codex Desktop 桌面端插件，并自动剥离 `CODEX_API_KEY`/`OPENAI_API_KEY`，避免意外消耗 API 额度或与桌面端冲突。
+4. **持久化会话防漂移**：将已确认的 `session_id -> { model, effort, cwd, sandbox }` 持久化至插件数据目录，`astra_resume` 跨重启自动继承原模型与推理档位，并拦截模型切换/跨项目误续聊（防止 GPT-6.2 丢弃内部推理链）。
+5. **桥接托管 Git Worktree + 高保真后台并行**：`worktree: true` 由桥接层直接创建独立 Git worktree（完美兼容 `--ignore-user-config`）并返回精确路径与基准 commit；`astra-partner` 子代理专用于互不重叠的后台并行模块并原样透传结果，杜绝“传话失真”。
 
 ---
 

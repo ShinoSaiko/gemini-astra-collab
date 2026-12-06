@@ -15,22 +15,23 @@ import readline from 'node:readline';
 
 const SERVER_INFO = {
   name: 'codex-astra-bridge',
-  version: '1.0.0',
+  version: '1.1.0',
 };
 
 const SERVER_INSTRUCTIONS = [
   'Bridge to OpenAI GPT-6.2 Astra and GPT-6.2 Sol via local Codex CLI using the user\'s ChatGPT subscription quota.',
-  'Use astra_consult for read-only deep reasoning, math, algorithms, architecture, and root-cause debugging.',
-  'Use astra_review for read-only code, diff, and security audits.',
-  'Use astra_code_task when delegating end-to-end coding/refactoring/bugfix work inside a workspace (supports git worktree isolation).',
-  'Use astra_resume with a returned session_id for multi-turn follow-ups without re-sending context.',
-  'Use astra_status for a zero-quota local health and login check.',
+  'Default to single-agent Gemini execution for routine or tightly coupled sequential work; invoke Astra for high-leverage tasks: rationale-isolated reviews, hard math/algorithms, stubborn root-cause debugging, or disjoint parallel modules.',
+  'Tools: astra_consult (read-only), astra_review (read-only), astra_code_task (workspace-write, optional managed Git worktree), astra_resume (preserves original session model/effort/cwd), astra_status (zero-quota check).',
 ].join(' ');
 
 const VALID_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const VALID_SANDBOXES = new Set(['read-only', 'workspace-write']);
+const VALID_REVIEW_SCOPES = new Set(['uncommitted', 'branch', 'commit', 'paths', 'custom']);
 const DEFAULT_MODEL = process.env.ASTRA_DEFAULT_MODEL || 'gpt-6.2-astra';
 const DEFAULT_TIMEOUT_SEC = 600;
-const MAX_TIMEOUT_SEC = 1800;
+const MAX_TIMEOUT_SEC = 1500; // Strictly below mcp_config.json timeoutSeconds (1800) for response headroom
+const MAX_STDERR_BYTES = 32 * 1024;
+const MAX_PERSISTED_SESSIONS = 200;
 
 /** Track active child processes by JSON-RPC request id for cancellation support */
 const activeChildren = new Map();
@@ -53,44 +54,140 @@ function sendError(id, code, message, data) {
   sendMessage({ jsonrpc: '2.0', id, error: err });
 }
 
+function getPluginDataDir() {
+  const base =
+    process.env.PLUGIN_DATA ||
+    path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'codex-astra-collab');
+  fs.mkdirSync(base, { recursive: true });
+  return base;
+}
+
+function getSessionStorePath() {
+  return path.join(getPluginDataDir(), 'sessions.json');
+}
+
+function loadSessionStore() {
+  const file = getSessionStorePath();
+  if (!fs.existsSync(file)) return {};
+  try {
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return data && typeof data === 'object' ? data : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionRecord(sessionId, record) {
+  if (!sessionId) return;
+  try {
+    const store = loadSessionStore();
+    store[sessionId] = {
+      ...record,
+      updatedAt: new Date().toISOString(),
+    };
+    const entries = Object.entries(store);
+    if (entries.length > MAX_PERSISTED_SESSIONS) {
+      entries.sort((a, b) => String(b[1]?.updatedAt || '').localeCompare(String(a[1]?.updatedAt || '')));
+      const trimmed = Object.fromEntries(entries.slice(0, MAX_PERSISTED_SESSIONS));
+      fs.writeFileSync(getSessionStorePath(), JSON.stringify(trimmed, null, 2), 'utf8');
+    } else {
+      fs.writeFileSync(getSessionStorePath(), JSON.stringify(store, null, 2), 'utf8');
+    }
+  } catch (err) {
+    logErr(`Failed to persist session metadata: ${err.message}`);
+  }
+}
+
+function getSessionRecord(sessionId) {
+  if (!sessionId) return null;
+  const store = loadSessionStore();
+  return store[String(sessionId).trim()] || null;
+}
+
+function normalizePathForCompare(p) {
+  const resolved = path.resolve(String(p));
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 /**
- * Resolve the cleanest executable for Codex CLI without relying on cmd.exe shell quoting.
- * Prefers native vendor codex.exe on Windows, falls back to node + codex.js, then PATH `codex`.
+ * Resolve Codex CLI executable WITHOUT shell: true (prevents cmd.exe quoting/metacharacter bugs).
  */
 function resolveCodexInvocation() {
   if (process.env.CODEX_BIN && fs.existsSync(process.env.CODEX_BIN)) {
+    const ext = path.extname(process.env.CODEX_BIN).toLowerCase();
+    if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+      return { command: process.execPath, prefixArgs: [process.env.CODEX_BIN], resolvedBy: 'CODEX_BIN-js' };
+    }
     return { command: process.env.CODEX_BIN, prefixArgs: [], resolvedBy: 'CODEX_BIN' };
   }
 
   if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
-    const npmPkg = path.join(appData, 'npm', 'node_modules', '@openai', 'codex');
-    const archCandidates = [
-      path.join(npmPkg, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
-      path.join(npmPkg, 'node_modules', '@openai', 'codex-win32-arm64', 'vendor', 'aarch64-pc-windows-msvc', 'bin', 'codex.exe'),
-    ];
-    for (const candidate of archCandidates) {
-      if (fs.existsSync(candidate)) {
-        return { command: candidate, prefixArgs: [], resolvedBy: 'npm-native-exe' };
+    const candidateRoots = [
+      process.env.APPDATA ? path.join(process.env.APPDATA, 'npm') : null,
+      path.join(os.homedir(), 'AppData', 'Roaming', 'npm'),
+      ...(process.env.PATH || '').split(';').filter(Boolean),
+    ].filter(Boolean);
+
+    const seen = new Set();
+    for (const root of candidateRoots) {
+      const key = root.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const directExe = path.join(root, 'codex.exe');
+      if (fs.existsSync(directExe)) {
+        return { command: directExe, prefixArgs: [], resolvedBy: 'path-exe' };
+      }
+
+      const npmPkg = path.join(root, 'node_modules', '@openai', 'codex');
+      const archCandidates = [
+        path.join(npmPkg, 'node_modules', '@openai', 'codex-win32-x64', 'vendor', 'x86_64-pc-windows-msvc', 'bin', 'codex.exe'),
+        path.join(npmPkg, 'node_modules', '@openai', 'codex-win32-arm64', 'vendor', 'aarch64-pc-windows-msvc', 'bin', 'codex.exe'),
+      ];
+      for (const candidate of archCandidates) {
+        if (fs.existsSync(candidate)) {
+          return { command: candidate, prefixArgs: [], resolvedBy: 'npm-native-exe' };
+        }
+      }
+
+      const codexJs = path.join(npmPkg, 'bin', 'codex.js');
+      if (fs.existsSync(codexJs)) {
+        return { command: process.execPath, prefixArgs: [codexJs], resolvedBy: 'npm-codex-js' };
       }
     }
 
-    const codexJs = path.join(npmPkg, 'bin', 'codex.js');
-    if (fs.existsSync(codexJs)) {
-      return { command: process.execPath, prefixArgs: [codexJs], resolvedBy: 'npm-codex-js' };
-    }
-
-    return { command: 'codex.cmd', prefixArgs: [], resolvedBy: 'path-cmd', shell: true };
+    throw new Error(
+      'Could not locate native codex.exe or @openai/codex/bin/codex.js (refusing unsafe cmd.exe shell fallback). Install @openai/codex globally or set CODEX_BIN.'
+    );
   }
 
   return { command: 'codex', prefixArgs: [], resolvedBy: 'path' };
 }
 
+function buildChildEnv() {
+  const env = { ...process.env, NO_COLOR: '1' };
+  // Enforce ChatGPT subscription OAuth unless caller explicitly allows API key billing
+  if (process.env.ASTRA_ALLOW_API_KEY !== '1') {
+    delete env.CODEX_API_KEY;
+    delete env.OPENAI_API_KEY;
+  }
+  return env;
+}
+
 function validateEffort(effort, fallback) {
-  if (!effort) return fallback;
+  if (effort === undefined || effort === null || String(effort).trim() === '') return fallback;
   const normalized = String(effort).trim().toLowerCase();
   if (!VALID_EFFORTS.has(normalized)) {
     throw new Error(`Invalid reasoning_effort "${effort}". Allowed: ${[...VALID_EFFORTS].join(', ')}`);
+  }
+  return normalized;
+}
+
+function validateSandbox(sandbox, fallback) {
+  if (sandbox === undefined || sandbox === null || String(sandbox).trim() === '') return fallback;
+  const normalized = String(sandbox).trim().toLowerCase();
+  if (!VALID_SANDBOXES.has(normalized)) {
+    throw new Error(`Invalid sandbox "${sandbox}". Allowed: ${[...VALID_SANDBOXES].join(', ')}`);
   }
   return normalized;
 }
@@ -103,17 +200,62 @@ function resolveWorkingDir(cwd) {
   return dir;
 }
 
-function isGitRepo(dir) {
-  try {
-    const res = spawnSync('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000,
-    });
-    return res.status === 0 && res.stdout.trim() === 'true';
-  } catch {
-    return false;
+function runGit(dir, args) {
+  return spawnSync('git', ['-C', dir, ...args], {
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 15000,
+  });
+}
+
+function getGitRepoInfo(dir) {
+  const inside = runGit(dir, ['rev-parse', '--is-inside-work-tree']);
+  if (inside.status !== 0 || inside.stdout.trim() !== 'true') {
+    return null;
   }
+  const top = runGit(dir, ['rev-parse', '--show-toplevel']);
+  const head = runGit(dir, ['rev-parse', '--verify', 'HEAD']);
+  const dirty = runGit(dir, ['status', '--porcelain']);
+  return {
+    root: top.status === 0 ? path.resolve(top.stdout.trim()) : dir,
+    headSha: head.status === 0 ? head.stdout.trim() : null,
+    isDirty: dirty.status === 0 && dirty.stdout.trim().length > 0,
+  };
+}
+
+/**
+ * Create a managed Git worktree so parallel edits stay isolated even with --ignore-user-config.
+ */
+function createManagedWorktree(workDir) {
+  const gitInfo = getGitRepoInfo(workDir);
+  if (!gitInfo) {
+    throw new Error(`worktree=true requires cwd to be inside a Git repository, but "${workDir}" is not a Git repo.`);
+  }
+  if (!gitInfo.headSha) {
+    throw new Error(`worktree=true requires at least one commit (HEAD) in "${workDir}".`);
+  }
+
+  const wtBase = path.join(getPluginDataDir(), 'worktrees');
+  fs.mkdirSync(wtBase, { recursive: true });
+  const repoSlug = path.basename(gitInfo.root).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const wtDir = path.join(wtBase, `${repoSlug}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+
+  const res = runGit(gitInfo.root, ['worktree', 'add', '--detach', wtDir, gitInfo.headSha]);
+  if (res.status !== 0) {
+    throw new Error(`Failed to create Git worktree at "${wtDir}": ${(res.stderr || res.stdout || '').trim()}`);
+  }
+
+  // Preserve subdirectory relative to repo root if caller targeted a subdirectory
+  const relSubdir = path.relative(gitInfo.root, workDir);
+  const effectiveCwd = relSubdir && !relSubdir.startsWith('..') ? path.join(wtDir, relSubdir) : wtDir;
+
+  return {
+    worktreeRoot: wtDir,
+    effectiveCwd,
+    sourceRoot: gitInfo.root,
+    baseSha: gitInfo.headSha,
+    sourceWasDirty: gitInfo.isDirty,
+  };
 }
 
 function clampTimeout(sec, fallback = DEFAULT_TIMEOUT_SEC) {
@@ -122,56 +264,115 @@ function clampTimeout(sec, fallback = DEFAULT_TIMEOUT_SEC) {
   return Math.min(Math.max(Math.round(val), 15), MAX_TIMEOUT_SEC);
 }
 
-/**
- * Parse JSONL events emitted by `codex exec --json`.
- */
-function parseCodexJsonl(rawStdout) {
-  let sessionId = null;
-  let usage = null;
-  const messages = [];
-  const fileChanges = [];
-  const commands = [];
-  const errors = [];
+function killProcessTree(child) {
+  if (!child || child.killed || !child.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 5000,
+      });
+    } else {
+      child.kill('SIGTERM');
+      setTimeout(() => {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+      }, 2500);
+    }
+  } catch {
+    try {
+      child.kill('SIGKILL');
+    } catch {
+      // ignore
+    }
+  }
+}
 
-  for (const rawLine of rawStdout.split(/\r?\n/)) {
+/**
+ * Incremental JSONL event accumulator (avoids retaining full stdout in memory).
+ */
+function createJsonlCollector() {
+  const state = {
+    sessionId: null,
+    usage: null,
+    turnCompleted: false,
+    turnFailed: false,
+    messages: [],
+    fileChanges: [],
+    failedFileChanges: [],
+    commands: [],
+    errors: [],
+    remainder: '',
+  };
+
+  function processLine(rawLine) {
     const line = rawLine.trim();
-    if (!line || !line.startsWith('{')) continue;
+    if (!line || !line.startsWith('{')) return;
 
     let ev;
     try {
       ev = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
 
     if (ev.type === 'thread.started' && ev.thread_id) {
-      sessionId = ev.thread_id;
-    } else if (ev.type === 'turn.completed' && ev.usage) {
-      usage = ev.usage;
+      state.sessionId = String(ev.thread_id);
+    } else if (ev.type === 'turn.completed') {
+      state.turnCompleted = true;
+      if (ev.usage) state.usage = ev.usage;
+    } else if (ev.type === 'turn.failed') {
+      state.turnFailed = true;
+      if (ev.error) {
+        state.errors.push(typeof ev.error === 'string' ? ev.error : JSON.stringify(ev.error));
+      } else {
+        state.errors.push('Turn failed without error details.');
+      }
     } else if (ev.type === 'error' && ev.message) {
-      errors.push(String(ev.message));
-    } else if (ev.type === 'turn.failed' && ev.error) {
-      errors.push(typeof ev.error === 'string' ? ev.error : JSON.stringify(ev.error));
+      state.errors.push(String(ev.message));
     } else if (ev.type === 'item.completed' && ev.item) {
       const item = ev.item;
       if (item.type === 'agent_message' && typeof item.text === 'string' && item.text.trim()) {
-        messages.push(item.text.trim());
+        state.messages.push(item.text.trim());
       } else if (item.type === 'file_change' && Array.isArray(item.changes)) {
+        const failed = String(item.status || '').toLowerCase() === 'failed';
         for (const ch of item.changes) {
-          if (ch && ch.path) fileChanges.push(`${ch.kind || 'edit'}: ${ch.path}`);
+          if (ch && ch.path) {
+            const label = `${ch.kind || 'edit'}: ${ch.path}`;
+            if (failed) state.failedFileChanges.push(label);
+            else state.fileChanges.push(label);
+          }
         }
       } else if (item.type === 'command_execution' && item.command) {
         const status = item.exit_code !== undefined ? `exit=${item.exit_code}` : item.status || 'done';
-        commands.push(`\`${String(item.command).slice(0, 120)}\` (${status})`);
+        state.commands.push(`\`${String(item.command).slice(0, 120)}\` (${status})`);
       }
     }
   }
 
-  return { sessionId, usage, messages, fileChanges, commands, errors };
+  return {
+    push(chunk) {
+      state.remainder += chunk;
+      const lines = state.remainder.split(/\r?\n/);
+      state.remainder = lines.pop() ?? '';
+      for (const l of lines) processLine(l);
+    },
+    finish() {
+      if (state.remainder) {
+        processLine(state.remainder);
+        state.remainder = '';
+      }
+      return state;
+    },
+  };
 }
 
 /**
- * Run a Codex CLI command asynchronously, passing prompt via stdin.
+ * Run a Codex CLI command asynchronously with incremental JSONL parsing,
+ * bounded stderr tail, safe stdin error handling, and process-tree cleanup.
  */
 function runCodexExec({
   requestId,
@@ -182,52 +383,58 @@ function runCodexExec({
   outputLastMessageFile,
 }) {
   return new Promise((resolve, reject) => {
-    const inv = resolveCodexInvocation();
+    let inv;
+    try {
+      inv = resolveCodexInvocation();
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
     const fullArgs = [...inv.prefixArgs, ...codexArgs];
     const startMs = Date.now();
 
     const child = spawn(inv.command, fullArgs, {
       cwd,
       windowsHide: true,
-      shell: Boolean(inv.shell),
+      shell: false,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        NO_COLOR: '1',
-      },
+      env: buildChildEnv(),
     });
 
     if (requestId !== undefined) {
       activeChildren.set(String(requestId), child);
     }
 
-    let stdout = '';
-    let stderr = '';
+    const collector = createJsonlCollector();
+    let stderrTail = '';
+    let stderrTruncated = false;
+    let stdinError = null;
     let timedOut = false;
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill('SIGTERM');
-        setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            // ignore
-          }
-        }, 3000);
-      } catch {
-        // ignore
-      }
+      killProcessTree(child);
     }, timeoutSeconds * 1000);
 
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
+
     child.stdout.on('data', (chunk) => {
-      stdout += chunk;
+      collector.push(chunk);
     });
+
     child.stderr.on('data', (chunk) => {
-      stderr += chunk;
+      stderrTail += chunk;
+      if (stderrTail.length > MAX_STDERR_BYTES) {
+        stderrTail = stderrTail.slice(-MAX_STDERR_BYTES);
+        stderrTruncated = true;
+      }
+    });
+
+    // Prevent EPIPE on early child exit from crashing the MCP server
+    child.stdin.on('error', (err) => {
+      stdinError = err.message;
     });
 
     child.on('error', (err) => {
@@ -240,6 +447,7 @@ function runCodexExec({
       clearTimeout(timer);
       if (requestId !== undefined) activeChildren.delete(String(requestId));
       const elapsedSec = ((Date.now() - startMs) / 1000).toFixed(1);
+      const parsed = collector.finish();
 
       let lastMessageFromFile = '';
       if (outputLastMessageFile && fs.existsSync(outputLastMessageFile)) {
@@ -250,18 +458,23 @@ function runCodexExec({
         }
       }
 
+      const trimmedStderr = stderrTail.trim();
       resolve({
         code,
         timedOut,
+        stdinError,
         elapsedSec,
-        stdout,
-        stderr: stderr.trim(),
+        parsed,
+        stderr: stderrTruncated ? `[stderr truncated to last ${MAX_STDERR_BYTES} bytes]\n${trimmedStderr}` : trimmedStderr,
         lastMessageFromFile,
       });
     });
 
-    // Write UTF-8 prompt to stdin and close
-    child.stdin.end(prompt, 'utf8');
+    try {
+      child.stdin.end(prompt, 'utf8');
+    } catch (err) {
+      stdinError = err.message;
+    }
   });
 }
 
@@ -273,6 +486,7 @@ function formatResultText({
   lastMessageFromFile,
   elapsedSec,
   extraMeta = [],
+  worktreeInfo = null,
 }) {
   const parts = [];
   const meta = [
@@ -293,14 +507,35 @@ function formatResultText({
 
   parts.push(`[Codex Bridge | ${meta.join(' | ')}]`);
 
+  if (worktreeInfo) {
+    const wtStatus = runGit(worktreeInfo.worktreeRoot, ['status', '--short']);
+    const dirtyNote = worktreeInfo.sourceWasDirty
+      ? ' (note: source repo had uncommitted edits; worktree branched cleanly from HEAD)'
+      : '';
+    parts.push(
+      `\n**Isolated Git Worktree**: \`${worktreeInfo.effectiveCwd}\` (base=${worktreeInfo.baseSha.slice(0, 12)})${dirtyNote}`
+    );
+    if (wtStatus.status === 0 && wtStatus.stdout.trim()) {
+      parts.push(`**Worktree git status**:\n\`\`\`\n${wtStatus.stdout.trim()}\n\`\`\``);
+    }
+    parts.push(
+      `Inspect diff via \`git -C "${worktreeInfo.worktreeRoot}" diff\` and remove when done via \`git -C "${worktreeInfo.sourceRoot}" worktree remove "${worktreeInfo.worktreeRoot}"\`.`
+    );
+  }
+
   if (parsed.fileChanges.length > 0) {
     const uniqueFiles = [...new Set(parsed.fileChanges)];
-    parts.push(`\n**Files touched by Astra (${uniqueFiles.length})**:\n${uniqueFiles.map((f) => `- ${f}`).join('\n')}`);
+    parts.push(`\n**Files modified (${uniqueFiles.length})**:\n${uniqueFiles.map((f) => `- ${f}`).join('\n')}`);
+  }
+
+  if (parsed.failedFileChanges.length > 0) {
+    const uniqueFailed = [...new Set(parsed.failedFileChanges)];
+    parts.push(`\n**Failed patch attempts (${uniqueFailed.length})**:\n${uniqueFailed.map((f) => `- ${f}`).join('\n')}`);
   }
 
   if (parsed.commands.length > 0) {
     const recentCmds = parsed.commands.slice(-8);
-    parts.push(`\n**Commands run by Astra (${parsed.commands.length})**:\n${recentCmds.map((c) => `- ${c}`).join('\n')}`);
+    parts.push(`\n**Commands run (${parsed.commands.length})**:\n${recentCmds.map((c) => `- ${c}`).join('\n')}`);
   }
 
   const finalBody =
@@ -309,8 +544,6 @@ function formatResultText({
 
   if (finalBody) {
     parts.push(`\n${finalBody}`);
-  } else {
-    parts.push('\n(No final agent message captured.)');
   }
 
   return parts.join('\n');
@@ -347,13 +580,65 @@ async function executeCodexCall({
   outputSchema = null,
   timeoutSeconds = DEFAULT_TIMEOUT_SEC,
 }) {
-  const workDir = resolveWorkingDir(cwd);
-  const chosenModel = String(model || DEFAULT_MODEL).trim();
-  const chosenEffort = validateEffort(effort, 'high');
+  let workDir;
+  let chosenModel;
+  let chosenEffort;
+  let chosenSandbox;
+  let worktreeInfo = null;
+
+  if (mode === 'resume') {
+    const sid = sessionId ? String(sessionId).trim() : '';
+    if (!sid) {
+      throw new Error('session_id is required for astra_resume.');
+    }
+    const saved = getSessionRecord(sid);
+
+    if (saved) {
+      if (model && String(model).trim() !== saved.model) {
+        throw new Error(
+          `Model mismatch on astra_resume: session ${sid} was created with "${saved.model}", but caller requested "${model}". Switching models in GPT-6.2 drops reasoning state; omit model or start a new session.`
+        );
+      }
+      if (cwd && normalizePathForCompare(cwd) !== normalizePathForCompare(saved.cwd)) {
+        throw new Error(
+          `Workspace mismatch on astra_resume: session ${sid} belongs to "${saved.cwd}", but caller passed cwd="${path.resolve(String(cwd))}". Pass the matching cwd or start a new session.`
+        );
+      }
+      workDir = resolveWorkingDir(saved.cwd);
+      chosenModel = saved.model;
+      chosenEffort = validateEffort(effort, saved.effort || 'high');
+      chosenSandbox = validateSandbox(sandbox, saved.sandbox || 'read-only');
+    } else {
+      workDir = resolveWorkingDir(cwd);
+      chosenModel = String(model || DEFAULT_MODEL).trim();
+      chosenEffort = validateEffort(effort, 'high');
+      chosenSandbox = validateSandbox(sandbox, undefined);
+    }
+  } else {
+    workDir = resolveWorkingDir(cwd);
+    chosenModel = String(model || DEFAULT_MODEL).trim();
+    chosenEffort = validateEffort(effort, 'high');
+    chosenSandbox = validateSandbox(sandbox, 'read-only');
+
+    if (worktree) {
+      worktreeInfo = createManagedWorktree(workDir);
+      workDir = worktreeInfo.effectiveCwd;
+    }
+  }
+
   const timeout = clampTimeout(timeoutSeconds);
 
-  if (worktree && !isGitRepo(workDir)) {
-    throw new Error(`worktree=true requires cwd to be inside a Git repository, but "${workDir}" is not a Git repo.`);
+  // Validate and resolve addDirs relative to workDir
+  const resolvedAddDirs = [];
+  if (mode === 'exec' && Array.isArray(addDirs)) {
+    for (const d of addDirs) {
+      if (!d || !String(d).trim()) continue;
+      const abs = path.resolve(workDir, String(d).trim());
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+        throw new Error(`Additional directory does not exist or is not a directory: ${abs}`);
+      }
+      resolvedAddDirs.push(abs);
+    }
   }
 
   const outFile = makeTempFile('codex-astra-last', '.txt');
@@ -362,9 +647,6 @@ async function executeCodexCall({
   try {
     const args = ['exec'];
     if (mode === 'resume') {
-      if (!sessionId || !String(sessionId).trim()) {
-        throw new Error('session_id is required for astra_resume.');
-      }
       args.push('resume');
     }
 
@@ -387,25 +669,18 @@ async function executeCodexCall({
 
     if (mode === 'exec') {
       args.push('-C', workDir);
-      if (sandbox) {
-        args.push('-s', sandbox);
+      if (chosenSandbox) {
+        args.push('-s', chosenSandbox);
       }
       if (ephemeral) {
         args.push('--ephemeral');
       }
-      if (worktree) {
-        args.push('--worktree');
-      }
-      if (Array.isArray(addDirs)) {
-        for (const d of addDirs) {
-          if (d && String(d).trim()) {
-            args.push('--add-dir', path.resolve(String(d)));
-          }
-        }
+      for (const absDir of resolvedAddDirs) {
+        args.push('--add-dir', absDir);
       }
     } else if (mode === 'resume') {
-      if (sandbox) {
-        args.push('-c', `sandbox_mode="${sandbox}"`);
+      if (chosenSandbox) {
+        args.push('-c', `sandbox_mode="${chosenSandbox}"`);
       }
     }
 
@@ -442,34 +717,79 @@ async function executeCodexCall({
       outputLastMessageFile: outFile,
     });
 
-    const parsed = parseCodexJsonl(res.stdout);
+    const parsed = res.parsed;
     if (!parsed.sessionId && sessionId) {
       parsed.sessionId = String(sessionId).trim();
     }
 
+    const finalBody =
+      res.lastMessageFromFile ||
+      (parsed.messages.length > 0 ? parsed.messages[parsed.messages.length - 1] : '');
+
+    const extraMeta = [
+      worktreeInfo ? `worktree=${worktreeInfo.worktreeRoot}` : null,
+      resolvedAddDirs.length > 0 ? `add_dirs=${resolvedAddDirs.join(',')}` : null,
+    ];
+
     if (res.timedOut) {
       return {
         isError: true,
-        text: `Codex timed out after ${timeout}s.${parsed.sessionId ? ` Partial session_id: ${parsed.sessionId}` : ''}\n${res.stderr ? `stderr: ${res.stderr.slice(-1000)}` : ''}`,
+        text: [
+          `Codex timed out after ${timeout}s.${parsed.sessionId ? ` session_id=${parsed.sessionId}` : ''}`,
+          worktreeInfo ? `worktree_path=${worktreeInfo.effectiveCwd}` : null,
+          parsed.fileChanges.length > 0 ? `Confirmed partial modifications:\n${[...new Set(parsed.fileChanges)].map((f) => `- ${f}`).join('\n')}` : null,
+          res.stderr ? `stderr:\n${res.stderr}` : null,
+        ].filter(Boolean).join('\n\n'),
       };
     }
 
-    if (res.code !== 0) {
-      const errDetail = parsed.errors.length > 0 ? parsed.errors.join('\n') : res.stderr || res.stdout.slice(-1500);
-      return {
-        isError: true,
-        text: `Codex exited with code ${res.code} (${res.elapsedSec}s).\n${errDetail}`,
-      };
+    const failed =
+      res.code !== 0 ||
+      parsed.turnFailed ||
+      !parsed.turnCompleted ||
+      !finalBody;
+
+    if (failed) {
+      const reasons = [];
+      if (res.code !== 0) reasons.push(`exit_code=${res.code}`);
+      if (parsed.turnFailed) reasons.push('turn.failed event received');
+      if (!parsed.turnCompleted) reasons.push('turn.completed event missing');
+      if (!finalBody) reasons.push('empty final agent message');
+      if (res.stdinError) reasons.push(`stdin_error=${res.stdinError}`);
+
+      const diag = [
+        `Codex call failed (${reasons.join(', ')}; elapsed=${res.elapsedSec}s).`,
+        parsed.sessionId ? `session_id=${parsed.sessionId}` : null,
+        worktreeInfo ? `worktree_path=${worktreeInfo.effectiveCwd}` : null,
+        parsed.errors.length > 0 ? `Errors:\n${parsed.errors.join('\n')}` : null,
+        parsed.fileChanges.length > 0 ? `Confirmed partial modifications:\n${[...new Set(parsed.fileChanges)].map((f) => `- ${f}`).join('\n')}` : null,
+        parsed.failedFileChanges.length > 0 ? `Failed patches:\n${[...new Set(parsed.failedFileChanges)].map((f) => `- ${f}`).join('\n')}` : null,
+        finalBody ? `Last partial message:\n${finalBody}` : null,
+        res.stderr ? `stderr:\n${res.stderr}` : null,
+      ].filter(Boolean).join('\n\n');
+
+      return { isError: true, text: diag };
+    }
+
+    // Persist verified session metadata ONLY after a confirmed successful turn
+    if (parsed.sessionId && !ephemeral) {
+      saveSessionRecord(parsed.sessionId, {
+        model: chosenModel,
+        effort: chosenEffort,
+        cwd: workDir,
+        sandbox: chosenSandbox || 'read-only',
+      });
     }
 
     const text = formatResultText({
       model: chosenModel,
       effort: chosenEffort,
-      sandbox: sandbox || (mode === 'resume' ? 'inherited' : 'read-only'),
+      sandbox: chosenSandbox || 'inherited',
       parsed,
       lastMessageFromFile: res.lastMessageFromFile,
       elapsedSec: res.elapsedSec,
-      extraMeta: [worktree ? 'worktree=true' : null],
+      extraMeta,
+      worktreeInfo,
     });
 
     return { isError: false, text };
@@ -480,12 +800,19 @@ async function executeCodexCall({
 }
 
 function handleStatus() {
-  const inv = resolveCodexInvocation();
+  let inv;
+  try {
+    inv = resolveCodexInvocation();
+  } catch (err) {
+    return { isError: true, text: `Codex Astra Bridge Status: ERROR\n${err.message}` };
+  }
+
   const runQuick = (args) => {
     const r = spawnSync(inv.command, [...inv.prefixArgs, ...args], {
       encoding: 'utf8',
       windowsHide: true,
-      shell: Boolean(inv.shell),
+      shell: false,
+      env: buildChildEnv(),
       timeout: 8000,
     });
     return {
@@ -496,14 +823,25 @@ function handleStatus() {
 
   const version = runQuick(['--version']);
   const login = runQuick(['login', 'status']);
+  const loginOut = login.output;
 
-  let gpt62Models = [];
+  let authMode = 'logged-out';
+  let isHealthy = false;
+  if (login.status === 0 && /\blogged in using chatgpt\b/i.test(loginOut)) {
+    authMode = 'chatgpt-subscription';
+    isHealthy = true;
+  } else if (login.status === 0 && /\blogged in\b/i.test(loginOut) && !/\bnot logged in\b/i.test(loginOut)) {
+    authMode = 'non-chatgpt-credentials';
+    isHealthy = true;
+  }
+
+  let visibleModels = [];
   const cachePath = path.join(os.homedir(), '.codex', 'models_cache.json');
   if (fs.existsSync(cachePath)) {
     try {
       const data = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
       const list = Array.isArray(data) ? data : data.models || [];
-      gpt62Models = list
+      visibleModels = list
         .filter((m) => m && typeof m.slug === 'string' && m.visibility !== 'hide')
         .map((m) => {
           const efforts = (m.supported_reasoning_levels || [])
@@ -512,91 +850,119 @@ function handleStatus() {
           return `- ${m.slug} (${m.display_name || m.slug}): efforts=[${efforts.join(', ')}]`;
         });
     } catch (e) {
-      gpt62Models = [`(Failed to read models_cache.json: ${e.message})`];
+      visibleModels = [`(Failed to read models_cache.json: ${e.message})`];
     }
   }
 
   const lines = [
-    `## Codex Astra Bridge Status`,
+    '## Codex Astra Bridge Status',
     `- **Resolved binary**: \`${inv.command}\` (${inv.resolvedBy})`,
     `- **Codex CLI version**: ${version.output || '(unknown)'}`,
-    `- **Auth status**: ${login.output || '(unknown)'}`,
+    `- **Auth status**: ${loginOut || '(unknown)'} (exit=${login.status}, mode=${authMode})`,
     `- **Default model**: \`${DEFAULT_MODEL}\``,
-    `- **Isolation mode**: \`--ignore-user-config\` (uses ChatGPT OAuth without Codex Desktop plugin interference)`,
+    `- **Isolation mode**: \`--ignore-user-config\` + ChatGPT subscription OAuth enforced (\`CODEX_API_KEY\` stripped)`,
+    `- **Session store**: \`${getSessionStorePath()}\``,
     '',
-    `### Available Visible Models`,
-    ...(gpt62Models.length > 0 ? gpt62Models : ['- (models_cache.json not found)']),
+    '### Available Visible Models',
+    ...(visibleModels.length > 0 ? visibleModels : ['- (models_cache.json not found)']),
   ];
 
-  const isLoggedIn = /logged in/i.test(login.output);
   return {
-    isError: !isLoggedIn,
+    isError: !isHealthy,
     text: lines.join('\n'),
   };
 }
 
 function buildReviewPrompt(args) {
   const scope = args.scope || 'uncommitted';
-  const focus = args.focus || 'correctness, edge cases, concurrency, security, performance, and API/data contract violations';
-  const extra = args.instructions ? `\nAdditional instructions:\n${args.instructions}\n` : '';
+  if (!VALID_REVIEW_SCOPES.has(scope)) {
+    throw new Error(`Invalid review scope "${scope}". Allowed: ${[...VALID_REVIEW_SCOPES].join(', ')}`);
+  }
+  if (scope === 'paths' && (!Array.isArray(args.paths) || args.paths.filter((p) => p && String(p).trim()).length === 0)) {
+    throw new Error('scope="paths" requires a non-empty paths array.');
+  }
+
+  const focus =
+    args.focus ||
+    'logic bugs, behavioral regressions, concurrency/race conditions, security vulnerabilities, edge cases, and API/data contract violations';
+  const extra = args.instructions ? `\n## Specification & Caller Instructions\n${args.instructions}\n` : '';
 
   let scopeInstruction = '';
   if (scope === 'uncommitted') {
-    scopeInstruction = 'Inspect all staged, unstaged, and untracked changes in the current Git repository (e.g., `git status`, `git diff`, `git diff --cached`).';
+    scopeInstruction = 'Inspect all staged, unstaged, and untracked changes in the current Git repository (`git status`, `git diff`, `git diff --cached`, and newly created files).';
   } else if (scope === 'branch') {
     const base = args.base_branch || 'main';
-    scopeInstruction = `Inspect all changes on the current branch compared to \`${base}\` (e.g., \`git diff ${base}...HEAD\`).`;
+    scopeInstruction = `Inspect all changes on the current branch compared to \`${base}\` (\`git diff ${base}...HEAD\` and affected files).`;
   } else if (scope === 'commit') {
     const sha = args.commit_sha || 'HEAD';
-    scopeInstruction = `Inspect the changes introduced by commit \`${sha}\` (e.g., \`git show ${sha}\`).`;
-  } else if (scope === 'paths' && Array.isArray(args.paths) && args.paths.length > 0) {
+    scopeInstruction = `Inspect the changes introduced by commit \`${sha}\` (\`git show ${sha}\` and surrounding context).`;
+  } else if (scope === 'paths') {
     scopeInstruction = `Read and audit these specific files/directories:\n${args.paths.map((p) => `- ${p}`).join('\n')}`;
   } else {
-    scopeInstruction = 'Audit the requested code/files in the working directory.';
+    scopeInstruction = 'Audit the requested code/files in the working directory per Caller Instructions.';
   }
 
   return [
-    'You are GPT-6.2 Astra performing an independent, rigorous READ-ONLY code and architecture review.',
-    'Do NOT edit, create, or delete any files.',
+    'You are an independent, adversarial code and architecture reviewer (READ-ONLY).',
+    'Audience: a peer engineering agent that will verify your exact citations and act on them directly. Do NOT edit, create, or delete any files.',
     '',
-    `## Scope`,
+    '## Review Principles',
+    '- EVIDENCE-FIRST: Anchor every claim to actual inspected `file:line` references, observed invariants, or read-only checks. Never speculate about unread files.',
+    '- ANTI-SYCOPHANCY: Do NOT assume the code or any implied rationale is correct. Actively look for broken invariants, edge-case regressions, hidden assumptions, and missing checks.',
+    '- NO TRUNCATED REASONING: Include the exact failure trigger and concrete fix for each defect so the reader has full technical context without re-investigating.',
+    '',
+    '## Scope',
     scopeInstruction,
     '',
-    `## Audit Focus`,
+    '## Audit Focus',
     focus,
     extra,
-    `## Required Output Format`,
-    '1. **Verdict**: Approve / Approve with nits / Request changes.',
-    '2. **Findings** (sorted by severity: Critical -> High -> Medium -> Low): for each finding include exact `file:line`, root cause, concrete failure scenario, and recommended fix.',
-    '3. **Missing Tests / Verification Gaps**: specific test cases worth adding.',
-    'Keep the review crisp, evidence-backed, and free of filler.',
+    '## Default Output Structure (unless Caller Instructions specify another format)',
+    '1. **Findings** (ordered strictly by severity: Critical -> High -> Medium -> Low): for each defect provide exact `file:line`, root cause, concrete failure scenario/input, and recommended fix. If no blocking defects exist, state that explicitly.',
+    '2. **Assumptions & Open Questions**: ambiguous requirements or implicit invariants that could break callers.',
+    '3. **Missing Tests & Residual Risks**: specific untested edge cases or verification gaps (required even when approving).',
+    '4. **Verdict & Brief Summary** (after findings by default): Approve / Approve with nits / Request changes, justified by observed structural guarantees or tests rather than generic praise.',
   ].join('\n');
 }
 
-function buildCodeTaskPrompt(args) {
+function buildCodeTaskPrompt(args, chosenModel) {
   const lines = [
-    'You are GPT-6.2 Astra collaborating with Gemini (lead orchestrator in Antigravity).',
-    'Complete the scoped engineering task below cleanly and thoroughly.',
+    `You are an autonomous engineering peer (${chosenModel}) executing a scoped coding task inside a workspace.`,
+    'Audience: a peer engineering agent (Gemini) that will inspect your diff and integrate your work.',
     '',
-    '## Task',
+    '## Goal & Specification',
     String(args.task || '').trim(),
   ];
 
   if (args.constraints) {
-    lines.push('', '## Constraints & Boundaries', String(args.constraints).trim());
+    lines.push('', '## Scope & Negative Constraints', String(args.constraints).trim());
   }
+
+  lines.push(
+    '',
+    '## Engineering Standards',
+    '- Reuse existing codebase patterns and conventions; do not refactor unrelated code or introduce speculative abstractions.',
+    '- Act autonomously to completion: if minor implementation details are unspecified, make a safe, well-reasoned assumption, note it briefly in your report, and proceed rather than pausing to ask.',
+    '- Write or update targeted tests only when requested or needed to cover the target bug/regression; verify with symptom-based checks rather than superficial string matching.',
+    '- Never claim a check passed unless you executed it and observed exit code 0.'
+  );
+
   if (args.verification_command) {
     lines.push(
       '',
-      '## Verification',
-      `Run and pass this verification command before finishing: \`${args.verification_command}\``
+      '## Done-When Verification',
+      `Run and pass this verification check before finishing: \`${args.verification_command}\``
     );
   }
 
   lines.push(
     '',
-    '## Final Report Requirements',
-    'Summarize: (1) root cause / approach, (2) exact files modified with key changes, (3) verification commands run and pass/fail output, (4) any remaining caveats or follow-ups for Gemini.'
+    '## Required Handoff Report',
+    'Provide complete technical details (do not omit critical caveats for brevity):',
+    '1. **Root Cause / Approach & Assumptions**: key design choices and any assumptions made.',
+    '2. **Exact Changes**: modified/created files with exact symbols and behavioral impact.',
+    '3. **Verification Results**: exact commands executed, exit status, and observed results.',
+    '4. **Residual Risks / Follow-ups**: edge cases or integration points for Gemini to double-check.'
   );
   return lines.join('\n');
 }
@@ -605,45 +971,43 @@ const TOOLS = [
   {
     name: 'astra_consult',
     description:
-      'Consult OpenAI GPT-6.2 Astra (or GPT-6.2 Sol) in READ-ONLY mode using the user\'s ChatGPT subscription quota. Best for complex algorithms, mathematical proofs/optimization, deep root-cause debugging, rigorous backend architecture, and independent second opinions. Astra can read files and run read-only inspection commands in cwd. Returns a session_id for follow-up via astra_resume.',
+      'READ-ONLY specialist consultation via GPT-6.2 Astra (or Sol) on ChatGPT quota. Use for hard math/algorithms, stubborn root-cause debugging, or strict architecture design. Avoid for routine reads or simple sequential steps. Returns session_id.',
     inputSchema: {
       type: 'object',
       properties: {
         prompt: {
           type: 'string',
-          description:
-            'Self-contained question or technical brief. Reference exact file paths in cwd so Astra can inspect them directly instead of pasting huge files.',
+          description: 'Self-contained 4-part brief: Goal, exact file paths/logs in cwd, Constraints, Expected Output.',
         },
         cwd: {
           type: 'string',
-          description: 'Absolute path of the workspace/project directory for Astra to inspect.',
+          description: 'Absolute path of the workspace directory.',
         },
         reasoning_effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           default: 'high',
-          description:
-            'Reasoning depth. Default "high" for standard consultation; use "xhigh" for hard algorithms, math proofs, or stubborn bugs; "max"/"ultra" only for extreme frontier reasoning; "medium"/"low" for quick checks.',
+          description: 'Depth: "high" default; "xhigh" for hard math/bugs; "max"/"ultra" for frontier proofs; "medium" for bounded checks.',
         },
         model: {
           type: 'string',
           default: 'gpt-6.2-astra',
-          description: 'Codex model slug. Defaults to "gpt-6.2-astra". Use "gpt-6.2-sol" for lightweight high-frequency tasks.',
+          description: 'Model slug (default "gpt-6.2-astra"; "gpt-6.2-sol" for bounded quick checks).',
         },
         images: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional local image paths to attach to the consultation.',
+          description: 'Optional local image paths.',
         },
         ephemeral: {
           type: 'boolean',
           default: false,
-          description: 'If true, do not persist session on disk (cannot be resumed later).',
+          description: 'If true, session is not persisted for resume.',
         },
         timeout_seconds: {
           type: 'integer',
           default: 600,
-          description: 'Max seconds to wait (15-1800, default 600).',
+          description: 'Max wait in seconds (15-1500, default 600).',
         },
       },
       required: ['prompt'],
@@ -652,7 +1016,7 @@ const TOOLS = [
   {
     name: 'astra_review',
     description:
-      'Run an independent READ-ONLY code, diff, or security audit with GPT-6.2 Astra. Ideal for cross-model verification after Gemini writes critical code, or auditing security/concurrency/edge cases before merge.',
+      'Rationale-isolated, adversarial READ-ONLY code/diff/security audit via GPT-6.2 Astra (severity-ordered findings with file:line evidence).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -664,44 +1028,44 @@ const TOOLS = [
           type: 'string',
           enum: ['uncommitted', 'branch', 'commit', 'paths', 'custom'],
           default: 'uncommitted',
-          description: 'What to review: uncommitted git changes, branch diff vs base_branch, specific commit, explicit file paths, or custom instructions.',
+          description: 'Review scope.',
         },
         base_branch: {
           type: 'string',
-          description: 'Base branch when scope="branch" (e.g. "main").',
+          description: 'Base branch for scope="branch" (default "main").',
         },
         commit_sha: {
           type: 'string',
-          description: 'Commit SHA when scope="commit".',
+          description: 'Commit SHA for scope="commit".',
         },
         paths: {
           type: 'array',
           items: { type: 'string' },
-          description: 'File or directory paths when scope="paths".',
+          description: 'Required non-empty file/directory paths for scope="paths".',
         },
         focus: {
           type: 'string',
-          description: 'Specific audit dimensions (e.g. "security, race conditions, numerical stability").',
+          description: 'Audit focus areas (e.g. "security, concurrency, edge cases").',
         },
         instructions: {
           type: 'string',
-          description: 'Additional context, invariants, or review instructions.',
+          description: 'Specs and invariants only—omit your own rationale/self-justification so review stays non-sycophantic.',
         },
         reasoning_effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           default: 'high',
-          description: 'Reasoning depth. Default "high"; use "xhigh" for security/concurrency/critical architecture reviews.',
+          description: 'Depth: "high" default; "xhigh" for security/concurrency/critical reviews.',
         },
         model: {
           type: 'string',
           default: 'gpt-6.2-astra',
-          description: 'Codex model slug (default "gpt-6.2-astra").',
+          description: 'Model slug (default "gpt-6.2-astra").',
         },
         timeout_seconds: {
           type: 'integer',
           default: 600,
-          description: 'Max seconds to wait (15-1800, default 600).',
+          description: 'Max wait in seconds (15-1500, default 600).',
         },
       },
       required: ['cwd'],
@@ -710,51 +1074,51 @@ const TOOLS = [
   {
     name: 'astra_code_task',
     description:
-      'Delegate a scoped coding, refactoring, algorithm implementation, or complex debugging task to GPT-6.2 Astra with workspace-write sandbox permissions. Astra edits files and runs tests directly. Set worktree=true inside Git repos to isolate Astra\'s edits when Gemini works in parallel.',
+      'Delegate a self-contained coding/refactoring/bugfix task to GPT-6.2 Astra with workspace-write sandbox. Set worktree=true inside Git repos to isolate edits in a bridge-managed Git worktree when Gemini works in parallel.',
     inputSchema: {
       type: 'object',
       properties: {
         cwd: {
           type: 'string',
-          description: 'Absolute path of the target project/workspace directory.',
+          description: 'Absolute path of target project/workspace directory.',
         },
         task: {
           type: 'string',
-          description: 'Clear, self-contained specification of the implementation or bugfix task, including relevant file paths and acceptance criteria.',
+          description: '4-part specification: Goal, target files/symbols, behavioral requirements, acceptance criteria.',
         },
         constraints: {
           type: 'string',
-          description: 'Explicit file boundaries or constraints (e.g. "Only modify src/solver/ and tests/; do not touch frontend files").',
+          description: 'Explicit negative file/dependency boundaries.',
         },
         verification_command: {
           type: 'string',
-          description: 'Test/build command Astra should run to verify its work (e.g. "pytest tests/test_solver.py").',
+          description: 'Runnable symptom-based test/build command to pass before finishing.',
         },
         worktree: {
           type: 'boolean',
           default: false,
-          description: 'If true (Git repos only), run Astra in an isolated managed Git worktree to prevent file conflicts during parallel Gemini + Astra work.',
+          description: 'If true (Git repos only), creates an isolated Git worktree from HEAD and returns its exact path for inspection.',
         },
         add_dirs: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional extra writable directories alongside cwd.',
+          description: 'Optional extra writable directories (resolved relative to cwd).',
         },
         reasoning_effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
           default: 'xhigh',
-          description: 'Reasoning depth. Defaults to "xhigh" for complex implementation/debugging tasks.',
+          description: 'Depth (default "xhigh").',
         },
         model: {
           type: 'string',
           default: 'gpt-6.2-astra',
-          description: 'Codex model slug (default "gpt-6.2-astra").',
+          description: 'Model slug (default "gpt-6.2-astra").',
         },
         timeout_seconds: {
           type: 'integer',
           default: 900,
-          description: 'Max seconds to wait (15-1800, default 900).',
+          description: 'Max wait in seconds (15-1500, default 900).',
         },
       },
       required: ['cwd', 'task'],
@@ -763,47 +1127,45 @@ const TOOLS = [
   {
     name: 'astra_resume',
     description:
-      'Continue an existing GPT-6.2 Astra session using its session_id from a previous astra_consult, astra_review, or astra_code_task call. Preserves Astra\'s full prior context for iterative follow-ups, counterarguments, or refining a fix.',
+      'Continue an existing session by session_id. Automatically preserves the original model, effort, workspace cwd, and sandbox (rejects model or workspace mismatches).',
     inputSchema: {
       type: 'object',
       properties: {
         session_id: {
           type: 'string',
-          description: 'The session_id (UUID) returned by a previous Astra tool call.',
+          description: 'UUID session_id from a previous Astra call.',
         },
         prompt: {
           type: 'string',
-          description: 'Follow-up question, feedback, or next instruction for Astra.',
+          description: 'Follow-up question, counter-evidence, or next instruction.',
         },
         cwd: {
           type: 'string',
-          description: 'Working directory (should match the original session cwd).',
+          description: 'Optional workspace path (must match original session cwd if known).',
         },
         sandbox: {
           type: 'string',
           enum: ['read-only', 'workspace-write'],
-          description: 'Optional sandbox override for this follow-up turn.',
+          description: 'Optional sandbox override.',
         },
         reasoning_effort: {
           type: 'string',
           enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-          default: 'high',
-          description: 'Reasoning depth for this follow-up turn.',
+          description: 'Optional effort override (omit to inherit original session effort).',
         },
         model: {
           type: 'string',
-          default: 'gpt-6.2-astra',
-          description: 'Codex model slug (default "gpt-6.2-astra").',
+          description: 'Leave unset to reuse the original session model (switching models is rejected to preserve GPT-6.2 reasoning state).',
         },
         images: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Optional local image paths to attach to the follow-up.',
+          description: 'Optional local image paths.',
         },
         timeout_seconds: {
           type: 'integer',
           default: 600,
-          description: 'Max seconds to wait (15-1800, default 600).',
+          description: 'Max wait in seconds (15-1500, default 600).',
         },
       },
       required: ['session_id', 'prompt'],
@@ -812,7 +1174,7 @@ const TOOLS = [
   {
     name: 'astra_status',
     description:
-      'Check local Codex CLI version, ChatGPT OAuth login status, resolved executable path, and available GPT-6.2 models. Runs locally with zero ChatGPT quota consumption.',
+      'Zero-quota local health check: Codex CLI version, ChatGPT OAuth login mode, binary path, and visible models.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -831,9 +1193,15 @@ async function handleToolCall(requestId, name, args = {}) {
     }
 
     if (name === 'astra_consult') {
+      const chosenModel = String(args.model || DEFAULT_MODEL).trim();
       const prompt = [
-        'You are GPT-6.2 Astra collaborating as a read-only specialist with Gemini in Antigravity.',
-        'Do NOT modify any files. Provide a rigorous, concrete, high-signal technical response.',
+        `You are a READ-ONLY specialist engineering peer (${chosenModel}) collaborating with Gemini in Antigravity.`,
+        'Audience: an engineering agent that will verify your citations and integrate your technical conclusions directly. Do NOT edit, create, or delete any files.',
+        '',
+        'Standards:',
+        '- Evidence-first: anchor claims to inspected files (`file:line`), concrete formulas/counterexamples, or read-only checks. Never guess unread file contents.',
+        '- Anti-sycophancy: challenge flawed premises, hidden assumptions, or suboptimal designs directly; if a simpler approach is strictly better, say so.',
+        '- Complete technical context: do not clip critical edge cases, caveats, or derivation steps for brevity. If minor details are missing, state your assumption explicitly and deliver a complete answer rather than pausing to ask clarifying questions.',
         '',
         String(args.prompt || '').trim(),
       ].join('\n');
@@ -843,7 +1211,7 @@ async function handleToolCall(requestId, name, args = {}) {
         mode: 'exec',
         prompt,
         cwd: args.cwd,
-        model: args.model || DEFAULT_MODEL,
+        model: chosenModel,
         effort: args.reasoning_effort || 'high',
         sandbox: 'read-only',
         images: args.images,
@@ -876,13 +1244,14 @@ async function handleToolCall(requestId, name, args = {}) {
     }
 
     if (name === 'astra_code_task') {
-      const prompt = buildCodeTaskPrompt(args);
+      const chosenModel = String(args.model || DEFAULT_MODEL).trim();
+      const prompt = buildCodeTaskPrompt(args, chosenModel);
       const res = await executeCodexCall({
         requestId,
         mode: 'exec',
         prompt,
         cwd: args.cwd,
-        model: args.model || DEFAULT_MODEL,
+        model: chosenModel,
         effort: args.reasoning_effort || 'xhigh',
         sandbox: 'workspace-write',
         worktree: Boolean(args.worktree),
@@ -903,8 +1272,8 @@ async function handleToolCall(requestId, name, args = {}) {
         sessionId: args.session_id,
         prompt: String(args.prompt || '').trim(),
         cwd: args.cwd,
-        model: args.model || DEFAULT_MODEL,
-        effort: args.reasoning_effort || 'high',
+        model: args.model,
+        effort: args.reasoning_effort,
         sandbox: args.sandbox,
         images: args.images,
         timeoutSeconds: args.timeout_seconds ?? 600,
@@ -936,11 +1305,7 @@ async function handleRequest(msg) {
       const child = activeChildren.get(String(params.requestId));
       if (child) {
         logErr(`Cancelling request ${params.requestId}`);
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
+        killProcessTree(child);
         activeChildren.delete(String(params.requestId));
       }
     }
@@ -1003,7 +1368,6 @@ rl.on('line', (line) => {
     logErr(`Invalid JSON on stdin: ${err.message}`);
     return;
   }
-  // Dispatch concurrently so multiple parallel tool calls don't block each other
   handleRequest(msg).catch((err) => {
     logErr(`Unhandled request error: ${err.stack || err.message}`);
   });
@@ -1011,11 +1375,7 @@ rl.on('line', (line) => {
 
 rl.on('close', () => {
   for (const child of activeChildren.values()) {
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      // ignore
-    }
+    killProcessTree(child);
   }
   process.exit(0);
 });

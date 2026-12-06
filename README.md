@@ -40,11 +40,11 @@ Antigravity (Gemini Lead Orchestrator)
 
 ### Key Design Highlights
 
-1. **Zero Dependencies**: Pure Node.js (`>=20`) ESM Stdio MCP server (`scripts/codex-astra-mcp.mjs`)—no `npm install`, no Python packages required.
-2. **ChatGPT OAuth Quota Reuse**: Runs `codex exec` with `--ignore-user-config` so it reuses your `codex login` ChatGPT session without colliding with Codex Desktop plugins or hooks.
-3. **Stateful Multi-Turn Sessions**: Captures `thread_id` from Codex JSONL output and exposes `astra_resume` so Gemini can debate tradeoffs or request revisions without re-sending context.
-4. **Parallel Execution & Git Worktree Isolation**: Includes the `astra-partner` subagent (`flash`) for background delegation and supports `worktree: true` in `astra_code_task` so Gemini and Astra never overwrite each other's files.
-5. **Windows-Ready**: Passes prompts via UTF-8 `stdin` (avoiding PowerShell quoting/encoding issues) and automatically sets `windows.sandbox="elevated"` and `approval_policy="never"` for clean sandboxed execution.
+1. **Anti-Degradation Prompting (Research-Backed)**: Built around *Single-Agent Default* (avoids the 39%–70% sequential-reasoning penalty from over-delegation), *Rationale-Isolated Adversarial Review* (anti-sycophancy), *GPT-6.2 Non-Truncated Handoffs*, and *Centralized Verification* by Gemini.
+2. **Zero Dependencies & Safe Process Handling**: Pure Node.js (`>=20`) ESM Stdio MCP server (`scripts/codex-astra-mcp.mjs`) with `shell: false`, streaming JSONL parsing, bounded stderr tails, `EPIPE` guards, and full process-tree cleanup.
+3. **ChatGPT OAuth Quota Reuse**: Runs `codex exec` with `--ignore-user-config` and strips `CODEX_API_KEY`/`OPENAI_API_KEY` so it uses your `codex login` ChatGPT subscription without colliding with Codex Desktop plugins or hooks.
+4. **Persistent Session Continuity**: Persists verified `session_id -> { model, effort, cwd, sandbox }` across MCP restarts and rejects model/workspace mismatches on `astra_resume` so GPT-6.2 never drops its reasoning chain.
+5. **Bridge-Managed Git Worktrees & Zero-Distortion Parallel Relay**: `worktree: true` creates an isolated detached Git worktree (compatible with `--ignore-user-config`) and returns the exact `worktree_path` + `base_commit`; `astra-partner` is reserved strictly for disjoint background tracks and returns Astra's verbatim results.
 
 ---
 
