@@ -26,6 +26,8 @@ This skill defines concrete, repeatable orchestration patterns for pairing **Gem
 
 ## Core Collaboration Patterns
 
+> **UI Visibility Requirement**: In every pattern below, call `update_steps` upfront to show the full Gemini + Astra plan in Antigravity's checklist, and update `update_focus` right before each `astra_*` / `invoke_subagent` call so the user sees live progress while Astra runs.
+
 ### Pattern 1: Parallel Dual-Track Build (Fastest End-to-End)
 Use when a feature cleanly splits into a **Gemini track** (UI/UX, frontend, docs, browser testing, glue code) and an **Astra track** (core algorithm, math engine, state machine, complex backend logic):
 
